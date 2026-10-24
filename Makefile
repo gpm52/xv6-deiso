@@ -151,6 +151,8 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_sync\
 	$U/_testtickets\
+	$U/_testsettickets\
+
 
 
 fs.img: mkfs/mkfs README $(UPROGS)

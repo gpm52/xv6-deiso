@@ -11,8 +11,6 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
-struct pstat pstatus;
-
 struct proc *initproc;
 
 int nextpid = 1;
@@ -46,6 +44,38 @@ proc_mapstacks(pagetable_t kpgtbl)
   }
 }
 
+// generador para el lottery scheduler
+static struct spinlock rand_lock;
+static uint rand_state = 2463534242U; // semilla distinta de 0
+
+static uint
+rand_next(void)
+{
+  acquire(&rand_lock);
+  uint x = rand_state;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  rand_state = x;
+  release(&rand_lock);
+  return x;
+}
+
+// devuelve un entero uniforme en [min, max). Requiere max > min.
+// descarta los valores < 2^32 mod range para evitar sesgo de módulo.
+// según claude es un generador pseudoaleatorio
+static uint
+getrandom(uint min, uint max)
+{
+  uint range = max - min;
+  uint threshold = (-range) % range;
+  uint r;
+  do {
+    r = rand_next();
+  } while (r < threshold);
+  return min + r % range;
+}
+
 // initialize the proc table.
 void
 procinit(void)
@@ -54,6 +84,7 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&rand_lock, "rand");
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -127,6 +158,8 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->tickets = 1; // por defecto, un ticket
+  p->ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -170,6 +203,8 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->tickets = 0;
+  p->ticks = 0;
   p->state = UNUSED;
 }
 
@@ -280,6 +315,9 @@ kfork(void)
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
+
+  // el hijo hereda los tickets del padre.
+  np->tickets = p->tickets;
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
@@ -436,38 +474,48 @@ scheduler(void)
 
   c->proc = 0;
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
-    int found = 0;
+    // (1) totaltickets: suma de tickets de los procesos RUNNABLE.
+    int totaltickets = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE)
+        totaltickets += p->tickets;
+      release(&p->lock);
+    }
+
+    if (totaltickets == 0) {
+      // nada que ejecutar; esperar a una interrupcion.
+      asm volatile("wfi"); //wait for interrupt, mejor que una espera ocupada
+      continue; //se continua por el principio del for
+    }
+
+    // (2) winner: ticket ganador en [0, totaltickets).
+    int winner = getrandom(0, totaltickets);
+
+    // (3) recorrer la tabla desde el principio acumulando tickets.
+    int counter = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+        counter += p->tickets;
+        if (counter > winner) {
+          // p gana la loteria.
+          p->state = RUNNING;
+          p->ticks++;
+          c->proc = p;
+          swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+          // Don't re-enable interrupts on release.
+          mycpu()->intena = 0;
+          c->proc = 0;
+          release(&p->lock);
+          break;
+        }
       }
       release(&p->lock);
-    }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
-      asm volatile("wfi");
     }
   }
 }
@@ -698,30 +746,33 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    printk("%d %s %s tickets=%d ticks=%d", p->pid, state, p->name,
+           p->tickets, p->ticks);
     printk("\n");
   }
 }
 
-uint64
-kgetpinfo(struct pstat *pstat) 
+// rellena una struct pstat con info de la tabla de procesos y la copia
+// a la direccion de usuario addr. 
+//returns 0 if OK, -1 if error.
+int
+kgetpinfo(uint64 addr)
 {
+  struct pstat ps; // 1 KB, cabe en la kstack
   struct proc *p;
-  int i;
 
-  for (i=0; i<NPROC; i++) {
-    acquire(&p->lock);
+  for (int i = 0; i < NPROC; i++) {
     p = &proc[i];
-    pstatus.inuse[i] = p->state != UNUSED;
-    pstatus.tickets[i] = p->tickets;
-    pstatus.pid[i] = p->pid;
-    pstatus.ticks[i]= p->ticks;
+    acquire(&p->lock);
+    ps.inuse[i] = (p->state != UNUSED);
+    ps.tickets[i] = p->tickets;
+    ps.pid[i] = p->pid;
+    ps.ticks[i] = p->ticks;
     release(&p->lock);
   }
 
-  if(copyout(myproc()->pagetable, myproc()->sz, pstat, (char *)&pstatus, sizeof(pstatus)) < 0) {
+  struct proc *me = myproc();
+  if (copyout(me->pagetable, me->sz, addr, (char *)&ps, sizeof(ps)) < 0)
     return -1;
-  }
-
   return 0;
 }
