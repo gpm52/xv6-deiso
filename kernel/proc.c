@@ -5,10 +5,13 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pstat.h"
 
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
+
+struct pstat pstatus;
 
 struct proc *initproc;
 
@@ -698,4 +701,27 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+uint64
+kgetpinfo(struct pstat *pstat) 
+{
+  struct proc *p;
+  int i;
+
+  for (i=0; i<NPROC; i++) {
+    acquire(&p->lock);
+    p = &proc[i];
+    pstatus.inuse[i] = p->state != UNUSED;
+    pstatus.tickets[i] = p->tickets;
+    pstatus.pid[i] = p->pid;
+    pstatus.ticks[i]= p->ticks;
+    release(&p->lock);
+  }
+
+  if(copyout(myproc()->pagetable, myproc()->sz, pstat, (char *)&pstatus, sizeof(pstatus)) < 0) {
+    return -1;
+  }
+
+  return 0;
 }

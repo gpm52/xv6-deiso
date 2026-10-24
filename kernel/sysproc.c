@@ -6,6 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "pstat.h"
 
 uint64
 sys_exit(void)
@@ -109,4 +110,31 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_settickets(void)
+{
+  int tickets;
+
+  argint(0, &tickets);
+  if (tickets < 1) {
+    return -1;
+  }
+  myproc()->tickets = tickets;
+
+  return 0;
+}
+
+uint64
+sys_getpinfo(void)
+{
+ struct pstat *pstat;
+ argaddr(0, (uint64 *)&pstat);
+ if(pstat == NULL) {
+  return -1;
+ }
+ return kgetpinfo(pstat);
+
+  return 0;
 }
