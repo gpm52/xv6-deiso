@@ -58,7 +58,7 @@ sys_sbrk(void)
     // memory, vmfault() will allocate it.
     if (addr + n < addr)
       return -1;
-    if (addr + n > TRAPFRAME)
+    if (addr + n > myproc()->mmapbase)
       return -1;
     myproc()->sz += n;
   }

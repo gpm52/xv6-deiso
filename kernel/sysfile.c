@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -526,5 +527,172 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+#define MMAP_FAILED ((uint64)-1)
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr, length, offset, len;
+  int prot, flags;
+  struct file *f;
+  struct proc *p = myproc();
+  struct vma *v;
+  int i;
+
+  argaddr(0, &addr);      // siempre 0: elige el kernel
+  argaddr(1, &length);
+  argint(2, &prot);
+  argint(3, &flags);
+  argaddr(5, &offset);
+  if (argfd(4, 0, &f) < 0)
+    return MMAP_FAILED;
+
+  // --- validación de argumentos ---
+  if (f->type != FD_INODE)
+    return MMAP_FAILED;
+  if (length == 0 || length > TRAPFRAME || (offset % PGSIZE) != 0)
+    return MMAP_FAILED;
+  if ((prot & ~(PROT_READ | PROT_WRITE)) != 0 || prot == 0)
+    return MMAP_FAILED;
+  if (flags != MAP_SHARED && flags != MAP_PRIVATE)
+    return MMAP_FAILED;
+
+  // --- permisos del fichero frente a los de la proyección ---
+  if ((prot & PROT_READ) && !f->readable)
+    return MMAP_FAILED;
+  if ((flags & MAP_SHARED) && (prot & PROT_WRITE) && !f->writable)
+    return MMAP_FAILED;
+
+  // --- elegir dirección: bajamos mmapbase ---
+  len = PGROUNDUP(length);
+  if (len > p->mmapbase || p->mmapbase - len < PGROUNDUP(p->sz))
+    return MMAP_FAILED;           // choca con el heap
+
+  // --- buscar una VMA libre ---
+  for (i = 0; i < NVMA; i++)
+    if (!p->vmas[i].used)
+      break;
+  if (i == NVMA)
+    return MMAP_FAILED;
+  v = &p->vmas[i];
+
+  p->mmapbase -= len;
+  v->used = 1;
+  v->addr = p->mmapbase;
+  v->length = len;
+  v->prot = prot;
+  v->flags = flags;
+  v->f = filedup(f);              // el fichero sobrevive a close(fd)
+  v->offset = offset;
+
+  return v->addr;
+}
+
+// Escribe en el fichero f, a partir de off, el contenido de la página
+// física pa (hasta PGSIZE bytes). No extiende el fichero: lo que cae
+// más allá de su tamaño se descarta.
+static void
+vma_writeback(struct file *f, uint64 off, uint64 pa)
+{
+  // igual que filewrite: pocas bloques por transacción para no
+  // superar el tamaño máximo del log.
+  int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+  int done = 0;
+
+  while (done < PGSIZE) {
+    int n = PGSIZE - done;
+    if (n > max)
+      n = max;
+
+    begin_op();
+    ilock(f->ip);
+    if (off + done >= f->ip->size) {   // resto de la página pasa del EOF
+      iunlock(f->ip);
+      end_op();
+      break;
+    }
+    if (n > f->ip->size - (off + done))
+      n = f->ip->size - (off + done);
+    int r = writei(f->ip, 0, pa + done, off + done, n);
+    iunlock(f->ip);
+    end_op();
+
+    if (r != n)
+      break;
+    done += n;
+  }
+}
+
+// Desmapea [addr, addr+len) de la VMA v: escribe al fichero las páginas
+// sucias si es MAP_SHARED, libera las páginas físicas y actualiza la VMA.
+// Si la VMA queda vacía, suelta la referencia al fichero.
+// addr y len deben ser múltiplos de PGSIZE y el rango tocar un extremo de v.
+void
+vmaunmap(struct proc *p, struct vma *v, uint64 addr, uint64 len)
+{
+  uint64 a, end = addr + len;
+
+  for (a = addr; a < end; a += PGSIZE) {
+    pte_t *pte = walk(p->pagetable, a, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+      continue;                        // nunca se tocó
+    if ((v->flags & MAP_SHARED) && (*pte & PTE_D))
+      vma_writeback(v->f, v->offset + (a - v->addr), PTE2PA(*pte));
+    uvmunmap(p->pagetable, a, 1, 1);
+  }
+
+  if (addr == v->addr) {
+    v->addr += len;
+    v->offset += len;
+  }
+  v->length -= len;
+
+  if (v->length == 0) {
+    fileclose(v->f);
+    v->used = 0;
+  }
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr, length, len, end;
+  struct proc *p = myproc();
+  struct vma *v = 0;
+  int i;
+
+  argaddr(0, &addr);
+  argaddr(1, &length);
+
+  if (length == 0 || addr % PGSIZE != 0)
+    return -1;
+  len = PGROUNDUP(length);
+  if (addr + len < addr)
+    return -1;
+  end = addr + len;
+
+  // buscar la VMA que contiene addr
+  for (i = 0; i < NVMA; i++) {
+    struct vma *c = &p->vmas[i];
+    if (c->used && addr >= c->addr && addr < c->addr + c->length) {
+      v = c;
+      break;
+    }
+  }
+  if (v == 0)
+    return -1;
+
+  // el rango debe caber en la VMA y tocar su principio o su final
+  // (no se permiten agujeros en medio)
+  if (end > v->addr + v->length)
+    return -1;
+  if (addr != v->addr && end != v->addr + v->length)
+    return -1;
+
+  // desmapear página a página
+    vmaunmap(p, v, addr, len);
   return 0;
 }

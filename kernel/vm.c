@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -451,6 +454,55 @@ copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
   }
 }
 
+// Devuelve la VMA del proceso que contiene va, o 0.
+static struct vma *
+findvma(struct proc *p, uint64 va)
+{
+  for (int i = 0; i < NVMA; i++) {
+    struct vma *v = &p->vmas[i];
+    if (v->used && va >= v->addr && va < v->addr + v->length)
+      return v;
+  }
+  return 0;
+}
+
+// Resuelve un fallo de página en una VMA: reserva una página,
+// la rellena desde el fichero y la mapea. Devuelve la pa o 0.
+static uint64
+vmafault(struct proc *p, struct vma *v, uint64 va, int read)
+{
+  char *mem;
+  int n, perm;
+
+  if (read ? !(v->prot & PROT_READ) : !(v->prot & PROT_WRITE))
+    return 0;
+
+  va = PGROUNDDOWN(va);
+  if (ismapped(p->pagetable, va))
+    return 0;        // ya mapeada: es una violación de permisos
+
+  if ((mem = kalloc()) == 0)
+    return 0;
+  memset(mem, 0, PGSIZE);
+
+  ilock(v->f->ip);
+  n = readi(v->f->ip, 0, (uint64)mem, v->offset + (va - v->addr), PGSIZE);
+  iunlock(v->f->ip);
+  if (n < 0) {
+    kfree(mem);
+    return 0;
+  }
+
+  perm = PTE_R | PTE_U;
+  if (v->prot & PROT_WRITE)
+    perm |= PTE_W;
+  if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, perm) != 0) {
+    kfree(mem);
+    return 0;
+  }
+  return (uint64)mem;
+}
+
 // allocate and map user memory if process is referencing a page
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
@@ -459,6 +511,11 @@ uint64
 vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
 {
   uint64 mem;
+  struct proc *p = myproc();
+  struct vma *v;
+
+  if ((v = findvma(p, va)) != 0)
+    return vmafault(p, v, va, read);
 
   if (va >= psz)
     return 0;

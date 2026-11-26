@@ -160,6 +160,8 @@ found:
   p->state = USED;
   p->tickets = 1; // por defecto, un ticket
   p->ticks = 0;
+  memset(p->vmas, 0, sizeof(p->vmas));
+  p->mmapbase = TRAPFRAME;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -278,7 +280,7 @@ growproc(int n)
 
   sz = p->sz;
   if (n > 0) {
-    if (sz + n > TRAPFRAME) {
+    if (sz + n > p->mmapbase) {
       return -1;
     }
     if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
@@ -312,6 +314,15 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+
+  // Copiar los mapeos mmap: mismas VMAs, una referencia más por fichero.
+  np->mmapbase = p->mmapbase;
+  for (i = 0; i < NVMA; i++) {
+    if (p->vmas[i].used) {
+      np->vmas[i] = p->vmas[i];
+      np->vmas[i].f = filedup(p->vmas[i].f);
+    }
+  }
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -370,6 +381,11 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  // Desmapear todas las regiones mmap (escribe al fichero lo modificado).
+  for (int i = 0; i < NVMA; i++)
+    if (p->vmas[i].used)
+      vmaunmap(p, &p->vmas[i], p->vmas[i].addr, p->vmas[i].length);
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {

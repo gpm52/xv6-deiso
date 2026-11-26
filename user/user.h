@@ -28,6 +28,8 @@ int uptime(void);
 int sync(void);
 int settickets(int);
 int getpinfo(struct pstat *);
+void *mmap(void *, uint64, int, int, int, uint64);
+int munmap(void *, uint64);
 
 // ulib.c
 int stat(const char *, struct stat *);

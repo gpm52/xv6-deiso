@@ -45,3 +45,5 @@ entry("uptime");
 entry("sync");
 entry("settickets");
 entry("getpinfo");
+entry("mmap");
+entry("munmap");

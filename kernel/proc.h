@@ -78,6 +78,19 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+#define NVMA 16   // máximo de mapeos por proceso
+
+// Virtual Memory Area: un rango de direcciones creado por mmap.
+struct vma {
+  int used;           // ¿esta entrada está en uso?
+  uint64 addr;        // dirección virtual de inicio (múltiplo de PGSIZE)
+  uint64 length;      // longitud en bytes (múltiplo de PGSIZE)
+  int prot;           // PROT_READ | PROT_WRITE
+  int flags;          // MAP_SHARED o MAP_PRIVATE
+  struct file *f;     // fichero mapeado (con referencia propia)
+  uint64 offset;      // offset en el fichero del inicio de la VMA
+};
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -103,4 +116,7 @@ struct proc {
   char name[16];               // Process name (debugging)
   int tickets;                 // Número de tickets para el lottery scheduler
   int ticks;                   // Número de tickets consumidos
+
+  struct vma vmas[NVMA];       // mapeos mmap del proceso
+  uint64 mmapbase;             // dirección más baja usada por mmaps
 };
