@@ -364,8 +364,15 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
 
     pte = walk(pagetable, va0, 0);
     // forbid copyout over read-only user text pages.
-    if ((*pte & PTE_W) == 0)
-      return -1;
+    if ((*pte & PTE_W) == 0) {
+      // ¿es una página COW? vmfault la resuelve; en el texto devuelve 0.
+      if (vmfault(pagetable, psz, va0, 0) == 0)
+        return -1;
+      pte = walk(pagetable, va0, 0);
+      if ((*pte & PTE_W) == 0)
+        return -1;
+    }
+    pa0 = PTE2PA(*pte); // puede haber cambiado tras el COW
 
     n = PGSIZE - (dstva - va0);
     if (n > len)
@@ -466,20 +473,48 @@ findvma(struct proc *p, uint64 va)
   return 0;
 }
 
+// Escritura sobre una página MAP_PRIVATE compartida y sin PTE_W.
+static uint64
+cowfault(pte_t *pte)
+{
+  uint64 pa = PTE2PA(*pte);
+  char *mem;
+
+  if (getref((void *)pa) == 1) { // ya somos el único dueño
+    *pte |= PTE_W;
+    sfence_vma();
+    return pa;
+  }
+  if ((mem = kalloc()) == 0)
+    return 0;
+  memmove(mem, (char *)pa, PGSIZE);
+  *pte = PA2PTE(mem) | PTE_FLAGS(*pte) | PTE_W;
+  kfree((void *)pa); // suelta nuestra referencia a la original
+  sfence_vma();
+  return (uint64)mem;
+}
+
 // Resuelve un fallo de página en una VMA: reserva una página,
 // la rellena desde el fichero y la mapea. Devuelve la pa o 0.
+// Si la página ya está mapeada, solo es válido una escritura COW.
 static uint64
 vmafault(struct proc *p, struct vma *v, uint64 va, int read)
 {
   char *mem;
   int n, perm;
+  pte_t *pte;
 
   if (read ? !(v->prot & PROT_READ) : !(v->prot & PROT_WRITE))
     return 0;
 
   va = PGROUNDDOWN(va);
-  if (ismapped(p->pagetable, va))
-    return 0;        // ya mapeada: es una violación de permisos
+  pte = walk(p->pagetable, va, 0);
+  if (pte && (*pte & PTE_V)) {
+    // Ya mapeada: solo es válido si es una escritura COW.
+    if (read || !(v->flags & MAP_PRIVATE) || (*pte & PTE_W))
+      return 0;
+    return cowfault(pte);
+  }
 
   if ((mem = kalloc()) == 0)
     return 0;
@@ -503,8 +538,36 @@ vmafault(struct proc *p, struct vma *v, uint64 va, int read)
   return (uint64)mem;
 }
 
+// Comparte con el hijo np las páginas ya cargadas de las VMAs de p.
+// En MAP_PRIVATE se quita PTE_W a ambos (copy-on-write).
+// Devuelve 0, o -1 si falta memoria (el llamador deshace lo hecho).
+int
+vmashare(struct proc *p, struct proc *np)
+{
+  for (int i = 0; i < NVMA; i++) {
+    struct vma *v = &p->vmas[i];
+    if (!v->used)
+      continue;
+    for (uint64 a = v->addr; a < v->addr + v->length; a += PGSIZE) {
+      pte_t *pte = walk(p->pagetable, a, 0);
+      if (pte == 0 || (*pte & PTE_V) == 0)
+        continue; // no cargada: el hijo la pedirá
+      if ((v->flags & MAP_PRIVATE) && (*pte & PTE_W))
+        *pte &= ~PTE_W; // COW: ya no se escribe directo
+      uint64 pa = PTE2PA(*pte);
+      if (mappages(np->pagetable, a, PGSIZE, pa, PTE_FLAGS(*pte)) != 0) {
+        sfence_vma();
+        return -1;
+      }
+      incref((void *)pa);
+    }
+  }
+  sfence_vma(); // el padre ha cambiado PTEs
+  return 0;
+}
+
 // allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
+// that was lazily allocated in sys_sbrk(), or that belongs to a VMA.
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
 uint64

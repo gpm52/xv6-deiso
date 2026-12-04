@@ -130,8 +130,20 @@ kexec(char *path, char **argv)
   safestrcpy(p->name, last, sizeof(p->name));
 
   // Commit to the user image.
+
+  // Commit to the user image.
+
+  // Los mmaps del programa antiguo no sobreviven al exec: se desmapean
+  // (volcando al fichero lo modificado) mientras p->pagetable sigue siendo
+  // la antigua.
+  for (int j = 0; j < NVMA; j++)
+    if (p->vmas[j].used)
+      vmaunmap(p, &p->vmas[j], p->vmas[j].addr, p->vmas[j].length);
+  p->mmapbase = TRAPFRAME;
+
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
+
   p->sz = sz;
   p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer

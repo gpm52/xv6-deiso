@@ -315,13 +315,34 @@ kfork(void)
   }
   np->sz = p->sz;
 
-  // Copiar los mapeos mmap: mismas VMAs, una referencia más por fichero.
+   // Copiar los mapeos mmap: mismas VMAs, una referencia más por fichero.
   np->mmapbase = p->mmapbase;
   for (i = 0; i < NVMA; i++) {
     if (p->vmas[i].used) {
       np->vmas[i] = p->vmas[i];
       np->vmas[i].f = filedup(p->vmas[i].f);
     }
+  }
+
+  // Compartir las páginas ya cargadas (COW en MAP_PRIVATE).
+  if (vmashare(p, np) < 0) {
+    struct file *fs[NVMA];
+    for (i = 0; i < NVMA; i++) {
+      fs[i] = 0;
+      if (np->vmas[i].used) {
+        uvmunmap(np->pagetable, np->vmas[i].addr,
+                 np->vmas[i].length / PGSIZE, 1);
+        fs[i] = np->vmas[i].f;
+      }
+    }
+    freeproc(np);
+    release(&np->lock);
+    // fileclose puede dormir: fuera del lock, y con copias locales
+    // porque tras release otro fork podría reutilizar np.
+    for (i = 0; i < NVMA; i++)
+      if (fs[i])
+        fileclose(fs[i]);
+    return -1;
   }
 
   // copy saved user registers.
